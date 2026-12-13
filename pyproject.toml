@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "renderbraid"
+version = "0.1.0"
+description = "Schedule image, audio and video jobs across calibrated render workers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+renderbraid = "renderbraid.cli:main"
+
+[tool.setuptools]
+packages = ["renderbraid"]

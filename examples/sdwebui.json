@@ -1,0 +1,20 @@
+{
+  "workers": [
+    {
+      "name": "webui", "device": "gpu0", "kind": "sdwebui",
+      "url": "http://127.0.0.1:7860",
+      "workloads": {
+        "sky": {
+          "params": {
+            "override_settings": {"sd_model_checkpoint": "LOCAL_CHECKPOINT.safetensors"},
+            "prompt": "watercolor of a turquoise sky over violet dunes, delicate rice paper texture",
+            "negative_prompt": "text, watermark",
+            "width": 512, "height": 512,
+            "sampler_name": "Euler", "steps": 20, "cfg_scale": 7,
+            "seed": "{seed}"
+          }
+        }
+      }
+    }
+  ]
+}

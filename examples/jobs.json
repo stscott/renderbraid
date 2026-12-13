@@ -1,0 +1,8 @@
+[
+  {"id": "dawn", "workload": "orbit", "seed": 7, "ext": "png"},
+  {"id": "bell", "workload": "chime", "seed": 8, "ext": "wav"},
+  {"id": "tide", "workload": "ripple", "seed": 9, "ext": "mp4"},
+  {"id": "dusk", "workload": "orbit", "seed": 11, "ext": "png"},
+  {"id": "echo", "workload": "chime", "seed": 13, "ext": "wav"},
+  {"id": "wave", "workload": "ripple", "seed": 14, "ext": "mp4"}
+]

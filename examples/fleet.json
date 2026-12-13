@@ -1,0 +1,64 @@
+{
+  "workers": [
+    {
+      "name": "studio-a", "device": "cpu-a", "kind": "command",
+      "watts": 22, "background": true,
+      "workloads": {
+        "orbit": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "color=s=480x270:r=1:d=1",
+            "-vf", "geq=lum=118+74*sin(hypot(X-240+92*sin(mod(T\\,1024))\\,Y-135+55*cos(mod(T\\,1024)))*0.12+X/30):cb=126+73*sin(X/44+mod(T\\,1024)):cr=132+77*cos(Y/27-mod(T\\,1024)),setpts=PTS-STARTPTS",
+            "-frames:v", "1", "-threads", "1", "-c:v", "png", "-update", "1", "{output}"
+          ]
+        },
+        "chime": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=1",
+            "-af", "aeval=0.24*sin(PI*n/s)*exp(-3*n/s)*(sin(2*PI*(220+11*mod(floor(t)\\,17))*n/s)+0.6*sin(3*PI*(220+11*mod(floor(t)\\,17))*n/s)),asetpts=PTS-STARTPTS",
+            "-c:a", "pcm_s16le", "{output}"
+          ]
+        },
+        "ripple": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "color=s=320x180:r=12:d=1",
+            "-vf", "geq=lum=112+83*sin(hypot(X-160+48*sin(mod(T\\,1024)*2)\\,Y-90)*0.13-mod(T\\,1024)*8):cb=126+87*sin(X/25+mod(T\\,1024)*2):cr=132+88*cos(Y/16-mod(T\\,1024)*3),setpts=PTS-STARTPTS",
+            "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "{output}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "studio-b", "device": "cpu-b", "kind": "command",
+      "watts": 18,
+      "workloads": {
+        "orbit": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "color=s=480x270:r=1:d=1",
+            "-vf", "geq=lum=118+74*sin(hypot(X-240+92*sin(mod(T\\,1024))\\,Y-135+55*cos(mod(T\\,1024)))*0.12+X/30):cb=126+73*sin(X/44+mod(T\\,1024)):cr=132+77*cos(Y/27-mod(T\\,1024)),setpts=PTS-STARTPTS",
+            "-frames:v", "1", "-threads", "1", "-c:v", "png", "-update", "1", "{output}"
+          ]
+        },
+        "chime": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=1",
+            "-af", "aeval=0.24*sin(PI*n/s)*exp(-3*n/s)*(sin(2*PI*(220+11*mod(floor(t)\\,17))*n/s)+0.6*sin(3*PI*(220+11*mod(floor(t)\\,17))*n/s)),asetpts=PTS-STARTPTS",
+            "-c:a", "pcm_s16le", "{output}"
+          ]
+        },
+        "ripple": {
+          "argv": [
+            "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
+            "-itsoffset", "{seed}", "-f", "lavfi", "-i", "color=s=320x180:r=12:d=1",
+            "-vf", "geq=lum=112+83*sin(hypot(X-160+48*sin(mod(T\\,1024)*2)\\,Y-90)*0.13-mod(T\\,1024)*8):cb=126+87*sin(X/25+mod(T\\,1024)*2):cr=132+88*cos(Y/16-mod(T\\,1024)*3),setpts=PTS-STARTPTS",
+            "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "{output}"
+          ]
+        }
+      }
+    }
+  ]
+}

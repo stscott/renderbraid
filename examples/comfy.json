@@ -1,0 +1,50 @@
+{
+  "workers": [
+    {
+      "name": "comfy", "device": "gpu0", "kind": "comfy",
+      "url": "http://127.0.0.1:8188",
+      "workloads": {
+        "sky": {
+          "graph": {
+            "1": {
+              "class_type": "CheckpointLoaderSimple",
+              "inputs": {"ckpt_name": "LOCAL_CHECKPOINT.safetensors"}
+            },
+            "2": {
+              "class_type": "CLIPTextEncode",
+              "inputs": {
+                "clip": ["1", 1],
+                "text": "watercolor of a turquoise sky over violet dunes, delicate rice paper texture"
+              }
+            },
+            "3": {
+              "class_type": "CLIPTextEncode",
+              "inputs": {"clip": ["1", 1], "text": "text, watermark"}
+            },
+            "4": {
+              "class_type": "EmptyLatentImage",
+              "inputs": {"width": 512, "height": 512, "batch_size": 1}
+            },
+            "5": {
+              "class_type": "KSampler",
+              "inputs": {
+                "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
+                "latent_image": ["4", 0], "seed": "{seed}", "steps": 20, "cfg": 7,
+                "sampler_name": "euler", "scheduler": "normal", "denoise": 1
+              }
+            },
+            "6": {
+              "class_type": "VAEDecode",
+              "inputs": {"samples": ["5", 0], "vae": ["1", 2]}
+            },
+            "7": {
+              "class_type": "SaveImage",
+              "inputs": {"images": ["6", 0], "filename_prefix": "Renderbraid"}
+            }
+          },
+          "node": "7", "field": "images"
+        }
+      }
+    }
+  ]
+}
