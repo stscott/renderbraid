@@ -1,13 +1,15 @@
 """End-to-end CLI checks using local one-frame WAV renders."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
+from unittest.mock import patch
 import wave
 
 from renderbraid.cli import main
@@ -75,6 +77,159 @@ class CliTest(unittest.TestCase):
         if status:
             self.assertTrue(stderr.getvalue())
         return stdout.getvalue()
+
+    def meter(self, *readings):
+        self.workers[0]["telemetry"] = {"gpu": "GPU-12345678-1234-1234-1234-123456789abc"}
+        energies = iter(readings)
+        self.clock = 0
+        counter = 0
+        active = self.workers[0]["telemetry"]["gpu"]
+
+        class Device:
+            @contextmanager
+            def open(self, gpu):
+                self.active = gpu == active
+                yield self
+
+            def energy_mj(self):
+                return counter if self.active else counter // 2
+
+        @contextmanager
+        def measure(worker, stop=None):
+            nonlocal counter
+            if "telemetry" not in worker:
+                yield {}
+                return
+            self.clock += 10
+            counter += 10_000  # Device energy during cooldown.
+            energy = next(energies)
+            if energy == "hot":
+                raise RuntimeError("temperature limit")
+            stats = {}
+            yield stats
+            if energy == "lost":
+                raise RuntimeError("sensor unavailable")
+            counter += energy * 1000
+            stats.update(measured_joules=energy, peak_c=78, cooldown_s=10)
+
+        def tick():
+            self.clock += 1
+            return self.clock
+
+        self.enterContext(patch("renderbraid.cli.telemetry._Device", Device))
+        self.enterContext(patch("renderbraid.cli.telemetry.measure", measure))
+        self.enterContext(patch("renderbraid.cli.perf_counter", tick))
+
+    def test_metered_calibration_and_run_exclude_cooldown_and_warmup(self):
+        del self.workers[0]["watts"]
+        self.jobs.append(_job("two", "tone", 2))
+        self.meter(100, 9, 3, 5, 6, 7)
+        self.invoke("calibrate")
+        profile = json.loads(self.profile.read_text())
+        self.assertEqual(profile["seconds"], {"synth": {"tone": 1}})
+        self.assertEqual(profile["joules"], {"synth": {"tone": 5}})
+        self.invoke("run", "--mode", "eco")
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertGreaterEqual(report["wall_s"], 22)
+        self.assertEqual(report["measured_joules"], 13)
+        self.assertEqual(report["fleet_measured_joules"], 33)
+        self.assertEqual(report["fleet_device_joules"], {"device": 33})
+        self.assertIsNone(report["estimated_joules"])
+        self.assertEqual([(j["measured_joules"], j["peak_c"], j["cooldown_s"], j["elapsed_s"])
+                          for j in report["jobs"]], [(6, 78, 10, 1), (7, 78, 10, 1)])
+
+    def test_fleet_includes_idle_devices_even_when_all_jobs_are_metered(self):
+        idle = self.worker("spare", "unused", "noise")
+        idle["telemetry"] = {"gpu": "GPU-12345678-1234-1234-1234-123456789abd"}
+        self.workers.append(idle)
+        self.meter(5, 6, 8)
+        self.invoke("calibrate", "--samples", "1")
+        self.invoke("run")
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual(report["measured_joules"], 8)
+        self.assertEqual(report["fleet_device_joules"], {"device": 18, "unused": 9})
+        self.assertEqual(report["fleet_measured_joules"], 27)
+
+    def test_partial_measurements_never_become_a_batch_total(self):
+        self.workers.append(self.worker("cpu", "other", "noise"))
+        self.jobs.append(_job("two", "noise", 2))
+        self.meter(5, 6, 8)
+        self.invoke("calibrate", "--samples", "1")
+        self.invoke("run", "--mode", "next-free")
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual([job["measured_joules"] for job in report["jobs"]], [8, None])
+        self.assertIsNone(report["measured_joules"])
+        self.assertEqual(report["fleet_device_joules"], {"device": 18, "other": None})
+        self.assertIsNone(report["fleet_measured_joules"])
+        self.assertIsNotNone(report["estimated_joules"])
+
+    def test_metered_profile_must_cover_all_calibrated_pairs(self):
+        self.workers[0] = self.worker("synth", "device", "tone", "noise")
+        self.jobs.append(_job("two", "noise", 2))
+        self.meter(1, 2, 3, 4)
+        self.invoke("calibrate", "--samples", "1")
+        profile = json.loads(self.profile.read_text())
+        self.jobs.pop()
+        self.assertEqual(profile.pop("joules"), {"synth": {"tone": 2, "noise": 4}})
+        for change in ({}, {"joules": []}, {"joules": {}}, {"joules": {"synth": {"tone": 2}}},
+                       *({"joules": {"synth": {"tone": 2, "noise": value}}}
+                         for value in (False, 0, -1, "3", None))):
+            with self.subTest(change=change):
+                self.profile.write_text(json.dumps(profile | change), encoding="utf-8")
+                self.invoke("run", status=1)
+        self.assertFalse(self.out.exists())
+
+    def test_hot_device_never_launches_or_calibrates(self):
+        self.jobs.append(_job("two", "tone", 2))
+        self.meter("hot", 5, 6, "hot")
+        self.invoke("calibrate", status=1)
+        self.assertFalse(self.profile.exists())
+        self.assertFalse((self.root / "seeds").exists())
+        self.invoke("calibrate", "--samples", "1")
+        self.invoke("run", status=1)
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual([j["status"] for j in report["jobs"]], ["failed", "skipped"])
+        self.assertEqual(report["estimated_joules"], 0)
+        self.assertIsNone(report["measured_joules"])
+        self.assertEqual(len((self.root / "seeds").read_text().splitlines()), 2)
+
+    def test_sensor_loss_preserves_finished_artifact_but_stops_device(self):
+        self.jobs.append(_job("two", "tone", 2))
+        self.meter(5, 6, "lost")
+        self.invoke("calibrate", "--samples", "1")
+        self.invoke("run", status=1)
+        report = json.loads((self.out / "report.json").read_text())
+        first, second = report["jobs"]
+        self.assertEqual((first["status"], second["status"]), ("failed", "skipped"))
+        self.assertIn("sensor unavailable", first["error"])
+        self.assertTrue((self.out / first["output"]).is_file())
+        self.assertFalse((self.out / "two.wav").exists())
+        self.assertEqual(report["estimated_joules"], 30)
+        self.assertIsNone(report["measured_joules"])
+
+    def test_interrupt_during_cooldown_skips_without_dispatch(self):
+        self.meter(5, 6)
+        self.invoke("calibrate", "--samples", "1")
+        cooling = Event()
+
+        def interrupt():
+            self.assertTrue(cooling.wait(3))
+            raise KeyboardInterrupt
+
+        @contextmanager
+        def interrupted(worker, stop):
+            cooling.set()
+            self.assertTrue(stop.wait(3))
+            yield {}
+
+        # Ctrl+C reaches the main thread waiting on the render queue, not the worker.
+        with (patch("renderbraid.cli.telemetry.measure", interrupted),
+              patch("concurrent.futures.Future.result", side_effect=interrupt)):
+            self.invoke("run", status=130)
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual(report["jobs"][0]["status"], "skipped")
+        self.assertEqual(report["jobs"][0]["error"], "Interrupted")
+        self.assertEqual(len((self.root / "seeds").read_text().splitlines()), 2)
 
     def test_measure_only_eligible_pairs_and_reuse_a_subset(self):
         self.workers = [self.worker("a", "dev1", "tone", "noise"),

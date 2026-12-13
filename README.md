@@ -29,14 +29,17 @@ From the checkout you can use `python3 -m renderbraid` instead of `renderbraid` 
 ## Commands and profiles
 
 ```text
+renderbraid discover  [--url ORIGIN ...] [--timeout 2]
+renderbraid discover  FLEET [--out NEWFILE] [--timeout 2]
 renderbraid calibrate FLEET JOBS --profile FILE [--samples 3] [--timeout 300]
 renderbraid plan      FLEET JOBS --profile FILE [--mode fast]
 renderbraid run       FLEET JOBS --profile FILE --out NEWDIR [--mode fast] [--timeout 300]
 ```
 
+- **Discover** checks which local or forwarded endpoints are responding, or filters a configured fleet. It doesn't render or start engines. See [Find available workers](#find-available-workers).
 - **Calibrate** renders real media. For each compatible worker and workload it uses the first matching job as a template, varies the seed, discards one warm-up and records the median of the timed samples in seconds. Budget for four renders per pair by default. Local calibration artifacts are temporary; engines can keep their own files and history. Choose a new profile filename; existing files aren't overwritten.
 - **Plan** doesn't render. It writes a JSON array to stdout with `id`, `worker`, `device`, `start_s` and `end_s`. Times are projections relative to batch start, not reservations. Compare modes against the same profile before spending compute.
-- **Run** executes the plan, in sequence per device and concurrently across devices. `--timeout` is in seconds per render, not per batch. Progress goes to stderr. Each success produces `<id>.<ext>` in a new directory. `report.json` records wall time, per-job assignment, elapsed time, status, output or error, and estimated joules where known. A render failure stops that device's queue; remaining jobs there are skipped, other devices finish, and the command exits nonzero. To retry, submit just the unfinished jobs to a fresh directory.
+- **Run** executes the plan, in sequence per device and concurrently across devices. `--timeout` is in seconds per render, not per batch. Progress goes to stderr. Each success produces `<id>.<ext>` in a new directory. `report.json` records wall time, per-job assignment, elapsed time, status, output or error, and [energy and temperature data](#local-nvidia-telemetry) where available. A failure stops that device's queue; remaining jobs there are skipped, other devices finish, and the command exits nonzero. To retry, submit just the unfinished jobs to a fresh directory.
 
 A profile contains measured `seconds` by worker and workload, sample count, workload shapes and a fleet fingerprint. Reuse it for different IDs, seeds, job counts or a subset of measured workloads. Changing the fleet (including recipes), adding a workload or changing its extension or VRAM requirement calls for fresh calibration. Recalibrate after changing hardware, engine versions, model files or network conditions too: the fingerprint can't detect external changes. Warm timings don't predict cold starts, contention or model swaps.
 
@@ -45,12 +48,12 @@ A profile contains measured `seconds` by worker and workload, sample count, work
 | `--mode` | Assignment rule |
 | --- | --- |
 | `fast` (default) | Prefer the earliest projected finish, including work already assigned to the device. |
-| `eco` | Prefer the lowest estimated joules per job: active watts × measured seconds. Requires wattage. |
+| `eco` | Prefer the lowest active energy per job. Use the worker's measured calibration joules for that workload if available, otherwise configured `watts` × calibrated seconds. |
 | `background` | Use only workers explicitly marked `"background": true`. This doesn't change OS priority. |
 | `capacity` | Prefer the most declared VRAM headroom for the job. |
 | `next-free` | Comparison policy: prefer the earliest available device, breaking ties by fleet order. |
 
-All modes need compatible measured workers. A job with no eligible worker prevents planning. Energy values are estimates, not meter readings; they don't account for idle power or the rest of the system.
+All modes need compatible calibrated workers. A job with no eligible worker prevents planning. `eco` skips workers with neither an energy measurement nor a wattage estimate. It compares measurements and estimates directly, so use comparable power figures. A worker with a lower estimate can beat a metered worker. For a comparison based only on measurements, omit `watts` from unmetered workers before calibration.
 
 ## Define a batch
 
@@ -84,6 +87,49 @@ Pair it with `[{"id":"note","workload":"tone","seed":0,"ext":"wav"}]`. This dete
 - `name` uniquely identifies a worker. `device` identifies the resource it occupies across the **whole fleet**. Give two engines sharing a GPU the same device ID; give GPUs on different hosts distinct IDs. This serializes jobs within one run, not across processes. You must bind engines to the intended hardware yourself.
 - Optional worker `vram_mb` is declared capacity, not live free memory. Job `vram_mb` defaults to zero. A positive requirement excludes workers with unknown or insufficient capacity. Optional `watts` is a positive active power estimate.
 - `kind: command` runs a trusted local argument list without shell expansion. Use `{output}` as an entire argument for the absolute output path and optionally `{seed}` for the decimal seed. Embedded placeholders aren't expanded. The program must finish with one media file at that path; command stdout and stderr are discarded.
+
+## Find available workers
+
+```sh
+renderbraid discover
+renderbraid discover --url http://127.0.0.1:18188 --url http://127.0.0.1:17860
+renderbraid discover examples/fleet.json --out local/available.json
+```
+
+Without a fleet, discovery checks `http://127.0.0.1:8188` and `http://127.0.0.1:7860`. Repeat `--url` to **replace** that list, for example with [SSH forwards](#reach-a-remote-engine-over-ssh). It checks the ComfyUI and WebUI APIs with a two-second timeout per probe by default. It doesn't scan a network or create recipes.
+
+With a fleet, discovery checks each HTTP worker's declared engine type. For command workers it looks up every recipe's executable without running it. A positive result doesn't verify models, recipes, GPU identity or telemetry. The JSON report on stdout includes an `available` count and per-worker results. If none are available, discovery exits with status 1 and writes no fleet.
+
+`--out` requires a configured fleet and a new filename. It saves just the available workers, including their recipes and any GPU identifiers. Keep this file private. Review it and use it as `FLEET` for **all three** of `calibrate`, `plan` and `run`. If the worker list changes, recalibrate.
+
+## Local NVIDIA telemetry
+
+Optional on Linux with an NVIDIA driver providing `libnvidia-ml.so.1` (NVML), GPU temperature and a cumulative energy counter. No Python GPU package is needed. **Bind the engine to the intended local GPU yourself.** Find its full UUID with `nvidia-smi -L`. Add this `telemetry` field to the worker alongside `device`, replacing the placeholder with that UUID:
+
+```json
+{
+  "telemetry": {
+    "gpu": "GPU-<full UUID>",
+    "pause_c": 82,
+    "resume_c": 75,
+    "wait_s": 120
+  }
+}
+```
+
+Only `gpu` is required inside `telemetry`; the other values shown are defaults. Workers sharing a `device` must use the same telemetry settings, and one GPU UUID cannot represent two devices. The UUID selects a sensor, **not** where the render runs. Never attach local telemetry to an SSH-forwarded engine. Leave `telemetry` out for remote or unsupported workers; you can still configure `watts` for estimates.
+
+During calibration and execution, Renderbraid checks temperature at render boundaries and samples it every 0.2 seconds. At or above `pause_c`, it warns on stderr and holds the next dispatch on that GPU until the temperature falls to or below `resume_c`. It **doesn't interrupt a running job**. Choose integer thresholds with `0 ≤ resume_c < pause_c ≤ 100` and a positive `wait_s` cooldown deadline. This guard applies only within the current process; it isn't a hardware safety cutoff.
+
+If the deadline expires, a sensor fails or the energy counter doesn't advance, calibration fails or the run stops that device's queue. A completed file can still be present if monitoring failed after rendering. Check the report before retrying. Renderbraid doesn't silently replace a failed measurement with an estimate.
+
+### Reading energy and timing results
+
+- **Profile:** `joules` holds the median measured energy per metered worker and workload, excluding warm-up. Changing telemetry settings requires a new profile. `plan --mode eco` uses the profile, not live sensor readings.
+- **Active jobs:** `measured_joules` is the change in the GPU's energy counter during each render. Missing measurements are `null`; the sum in `report.json` is `null` unless every job succeeded with a measurement. `estimated_joules` is separate: configured watts × actual elapsed seconds.
+- **Whole batch:** `fleet_device_joules` records the counter change for each configured device over the entire run, including cooldown, idle time and GPUs assigned no jobs. Unmetered devices and unavailable readings are `null`. `fleet_measured_joules` sums these readings only when every device has one; otherwise it is `null` and you can still inspect individual readings. This total can be **higher in `eco` mode**: saving energy per job can keep the whole fleet powered for longer.
+- **Scope:** GPU counters include other activity on those GPUs, not wall-outlet energy for the machine. Reserve the GPUs for meaningful comparisons. Don't add active, fleet and estimated figures together.
+- **Timing:** metered jobs report sampled peak temperature (`peak_c`) and time waiting to cool before dispatch (`cooldown_s`). Calibrated seconds and job `elapsed_s` exclude cooldown; batch `wall_s` includes it. The planned finish times don't predict thermal waits.
 
 ## Use existing render engines
 

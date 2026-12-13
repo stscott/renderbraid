@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import TIMEOUT_MAX, Event
 from time import perf_counter
 
+from . import discovery, telemetry
 from .backends import MEDIA_EXTENSIONS, render
 from .config import load_fleet, load_jobs, read_json
 from .scheduler import compatible, plan
@@ -22,6 +23,7 @@ from .scheduler import compatible, plan
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="renderbraid", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    discovery.add_parser(commands)
     for name, help_text in (
         ("calibrate", "measure each compatible worker and recipe"),
         ("plan", "print the predicted schedule as JSON without rendering"),
@@ -79,9 +81,12 @@ def _positive(value) -> bool:
     return type(value) in (int, float) and value > 0 and math.isfinite(value)
 
 
-def _load_seconds(path: Path, workers: list[dict], workloads: dict) -> dict:
+def _load_profile(path: Path, workers: list[dict], workloads: dict) -> tuple[dict, dict]:
     profile = read_json(path)
     fields = {"version", "fingerprint", "workloads", "samples", "seconds"}
+    metered = {worker["name"] for worker in workers if "telemetry" in worker}
+    if metered:
+        fields.add("joules")
     if (not isinstance(profile, dict) or profile.keys() != fields
             or type(profile["version"]) is not int or profile["version"] != 1
             or type(profile["samples"]) is not int or profile["samples"] < 1):
@@ -102,15 +107,28 @@ def _load_seconds(path: Path, workers: list[dict], workloads: dict) -> dict:
         raise ValueError("Profile does not match fleet or workload shapes; recalibrate")
 
     seconds = profile["seconds"]
+    joules = profile.get("joules", {})
     targets = _targets(workers, saved)
     if not isinstance(seconds, dict) or seconds.keys() != targets.keys():
         raise ValueError("Invalid profile workers")
+    if not isinstance(joules, dict) or joules.keys() != metered:
+        raise ValueError("Invalid profile metered workers")
     for worker, names in targets.items():
-        times = seconds[worker]
-        if (not isinstance(times, dict) or times.keys() != set(names)
-                or not all(_positive(time) for time in times.values())):
-            raise ValueError(f"Invalid profile timings for {worker}")
-    return seconds
+        expected = set(names)
+        metrics = ("seconds", "joules") if worker in metered else ("seconds",)
+        for field in metrics:
+            values = profile[field][worker]
+            if (not isinstance(values, dict) or values.keys() != expected
+                    or not all(_positive(value) for value in values.values())):
+                raise ValueError(f"Invalid profile {field} for {worker}")
+    return seconds, joules
+
+
+def _readings(stats: dict) -> str:
+    if not stats:
+        return ""
+    return (f" {stats['measured_joules']:.3f}J peak {stats['peak_c']}C"
+            f" cooldown {stats['cooldown_s']:.3f}s")
 
 
 def _calibrate(args, workers, examples, workloads, seeds) -> None:
@@ -118,13 +136,17 @@ def _calibrate(args, workers, examples, workloads, seeds) -> None:
         raise FileExistsError(f"Profile already exists: {args.profile}")
     targets = _targets(workers, workloads)
     seconds = {}
+    joules = {}
     with TemporaryDirectory(dir=args.profile.parent) as directory:
         for worker in workers:
             name = worker["name"]
             seconds[name] = {}
+            if "telemetry" in worker:
+                joules[name] = {}
             for recipe in targets[name]:
                 job = examples[recipe]
                 times = []
+                energies = []
                 for index in range(args.samples + 1):
                     # Do not time a cache hit or prime the queue's actual seeds.
                     seed = secrets.randbits(31)
@@ -134,15 +156,25 @@ def _calibrate(args, workers, examples, workloads, seeds) -> None:
                     output = Path(directory) / f"{seed}.{job['ext']}"
                     step = f"sample {index}/{args.samples}" if index else "warmup"
                     print(f"{name}: {recipe} {step}", file=sys.stderr)
-                    start = perf_counter()
-                    render(worker, {**job, "seed": seed}, output, args.timeout)
-                    duration = perf_counter() - start
+                    with telemetry.measure(worker) as stats:
+                        start = perf_counter()
+                        render(worker, {**job, "seed": seed}, output, args.timeout)
+                        duration = perf_counter() - start
+                    if stats:
+                        print(f"{name}: {recipe}{_readings(stats)}", file=sys.stderr)
                     output.unlink()
                     if index:
                         times.append(duration)
+                        if name in joules:
+                            energies.append(stats["measured_joules"])
                 seconds[name][recipe] = median(times)
-    _save(args.profile, {"version": 1, "fingerprint": _fingerprint(workers, workloads),
-                         "workloads": workloads, "samples": args.samples, "seconds": seconds})
+                if energies:
+                    joules[name][recipe] = median(energies)
+    profile = {"version": 1, "fingerprint": _fingerprint(workers, workloads),
+               "workloads": workloads, "samples": args.samples, "seconds": seconds}
+    if joules:
+        profile["joules"] = joules
+    _save(args.profile, profile)
 
 
 def _run(args, workers, jobs, schedule) -> int:
@@ -150,6 +182,7 @@ def _run(args, workers, jobs, schedule) -> int:
     by_job = {job["id"]: job for job in jobs}
     queues = {}
     for row in schedule:
+        row["measured_joules"] = None
         queues.setdefault(row["device"], []).append(row)
     stop = Event()
 
@@ -168,43 +201,61 @@ def _run(args, workers, jobs, schedule) -> int:
                 print(f"{label} skipped", file=sys.stderr)
                 continue
             output = args.out / f"{job['id']}.{job['ext']}"
-            print(f"{label} started", file=sys.stderr)
-            start = perf_counter()
+            elapsed = 0.0
             try:
-                render(worker, job, output, args.timeout)
+                with telemetry.measure(worker, stop=stop) as stats:
+                    if stop.is_set():  # Interrupted during cooldown.
+                        raise InterruptedError
+                    print(f"{label} started", file=sys.stderr)
+                    start = perf_counter()
+                    try:
+                        render(worker, job, output, args.timeout)
+                    finally:
+                        elapsed = perf_counter() - start
+                    # The artifact is published even if the final sensor read fails.
+                    row["output"] = output.name
             except (ValueError, RuntimeError, OSError) as exc:
+                if isinstance(exc, InterruptedError) and stop.is_set() and not elapsed:
+                    break
                 row.update(status="failed", error=str(exc))
                 failure = f"Earlier job {job['id']} failed on this device"
             else:
-                row.update(status="ok", output=output.name)
-            elapsed = perf_counter() - start
+                row.update(stats, status="ok")
+                label += _readings(stats)
             row.update(elapsed_s=elapsed, estimated_joules=(
                 worker["watts"] * elapsed if "watts" in worker else None))
             print(f"{label} {row['status']} {elapsed:.3f}s {row.get('error', '')}".rstrip(),
                   file=sys.stderr)
 
     args.out.mkdir(mode=0o700)
-    start = perf_counter()
-    with ThreadPoolExecutor(max_workers=len(queues)) as pool:
-        try:
-            futures = [pool.submit(consume, queue) for queue in queues.values()]
-            for future in futures:
-                future.result()
-        except KeyboardInterrupt:
-            stop.set()
-            print("Interrupted; finishing active renders", file=sys.stderr)
-    wall = perf_counter() - start
-    total = 0.0
+    with telemetry.fleet_energy(workers) as fleet_stats:
+        start = perf_counter()
+        with ThreadPoolExecutor(max_workers=len(queues)) as pool:
+            try:
+                futures = [pool.submit(consume, queue) for queue in queues.values()]
+                for future in futures:
+                    future.result()
+            except KeyboardInterrupt:
+                stop.set()
+                print("Interrupted; finishing active renders", file=sys.stderr)
+        wall = perf_counter() - start
+
+    def total(field):
+        result = 0.0
+        for row in schedule:
+            if row[field] is None:
+                return None
+            result += row[field]
+        return result
+
     for row in schedule:
         # An interrupt during pool submission can leave entire queues unstarted.
         if stop.is_set() and "status" not in row:
             row.update(status="skipped", elapsed_s=0, estimated_joules=0, error="Interrupted")
-        if row["estimated_joules"] is None:
-            total = None
-        elif total is not None:
-            total += row["estimated_joules"]
     _save(args.out / "report.json", {"mode": args.mode, "wall_s": wall, "jobs": schedule,
-                                     "estimated_joules": total})
+                                     "estimated_joules": total("estimated_joules"),
+                                     "measured_joules": total("measured_joules"),
+                                     **fleet_stats})
     if stop.is_set():
         return 130
     return int(any(row["status"] != "ok" for row in schedule))
@@ -213,6 +264,8 @@ def _run(args, workers, jobs, schedule) -> int:
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "discover":
+            return discovery.run(args)
         if args.command != "plan" and not 0 < args.timeout <= TIMEOUT_MAX:
             raise ValueError(f"--timeout must be positive and no greater than {TIMEOUT_MAX}s")
         if args.command == "calibrate" and args.samples < 1:
@@ -227,8 +280,8 @@ def main(argv=None) -> int:
         if args.command == "calibrate":
             _calibrate(args, workers, examples, workloads, {job["seed"] for job in jobs})
             return 0
-        seconds = _load_seconds(args.profile, workers, workloads)
-        schedule = plan(workers, jobs, seconds, args.mode)
+        seconds, joules = _load_profile(args.profile, workers, workloads)
+        schedule = plan(workers, jobs, seconds, args.mode, joules=joules)
         if args.command == "plan":
             print(json.dumps(schedule, indent=2, allow_nan=False))
             return 0

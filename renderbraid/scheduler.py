@@ -1,7 +1,7 @@
 """Plan whole jobs against measured recipe times, with one queue per device."""
 
 from heapq import nsmallest
-from math import isfinite
+from sys import float_info
 from typing import NamedTuple
 
 
@@ -17,7 +17,12 @@ def compatible(worker: dict, job: dict) -> bool:
             and worker.get("vram_mb", 0) >= job.get("vram_mb", 0))
 
 
-def _options(workers, job, seconds, mode) -> list[_Option]:
+def _positive(value, unit, name, workload):
+    if type(value) not in (int, float) or not 0 < value <= float_info.max:
+        raise ValueError(f"Invalid {unit} for {name}/{workload}")
+
+
+def _options(workers, job, seconds, mode, joules) -> list[_Option]:
     options = []
     best_cost = None
     workload = job["workload"]
@@ -26,22 +31,24 @@ def _options(workers, job, seconds, mode) -> list[_Option]:
             continue
         if mode == "background" and not worker.get("background", False):
             continue
-        if mode == "eco" and "watts" not in worker:
-            continue
         name = worker["name"]
-        timings = seconds.get(name, {})
-        if workload not in timings:
+        if mode == "eco":
+            energies = joules.get(name) if joules is not None else None
+            measured = energies is not None and workload in energies
+            if not measured and "watts" not in worker:
+                continue
+        timings = seconds.get(name)
+        if timings is None or workload not in timings:
             continue
         duration = timings[workload]
-        if (type(duration) not in (int, float) or not isfinite(duration)
-                or duration <= 0):
-            raise ValueError(f"Invalid seconds for {name}/{workload}")
+        _positive(duration, "seconds", name, workload)
 
         # These objectives are independent of queue length. Keep ties so
         # equivalent choices can still share the batch across devices.
         cost = 0
         if mode == "eco":
-            cost = worker["watts"] * duration
+            cost = energies[workload] if measured else worker["watts"] * duration
+            _positive(cost, "joules", name, workload)
         elif mode == "capacity":
             cost = -worker.get("vram_mb", -1)
         if best_cost is None or cost < best_cost:
@@ -67,12 +74,14 @@ def _priority(options):
 
 
 def plan(workers: list[dict], jobs: list[dict], seconds: dict[str, dict[str, float]],
-         mode: str = "fast") -> list[dict]:
+         mode: str = "fast", *, joules: dict[str, dict[str, float]] | None = None) -> list[dict]:
     """Favor fewer devices, then larger slowdowns, then longer recipes.
 
     Greedy earliest finish estimates makespan, not a global optimum. The
     next-free baseline instead uses input order and ignores service time
     when picking a worker. Fleet order breaks placement ties.
+    Eco uses each worker's measured joules for the recipe when available,
+    otherwise estimating that candidate's energy from watts and duration.
     """
     if mode not in ("fast", "eco", "background", "capacity", "next-free"):
         raise ValueError(f"Unknown mode: {mode}")
@@ -85,7 +94,7 @@ def plan(workers: list[dict], jobs: list[dict], seconds: dict[str, dict[str, flo
     for job in jobs:
         key = recipe(job)
         if key not in choices:
-            options = _options(workers, job, seconds, mode)
+            options = _options(workers, job, seconds, mode, joules)
             choices[key] = options
             if mode != "next-free":
                 priority[key] = _priority(options)

@@ -77,6 +77,21 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(fleet[-1:], jobs("p"), times, "eco")
 
+    def test_eco_uses_measurements_per_recipe_and_estimates_only_missing_costs(self):
+        fleet = [worker("a", "p", "q", watts=10), worker("b", "p", "q")]
+        times = {"a": {"p": 1, "q": 2}, "b": {"p": 2, "q": 1}}
+        energy = {"a": {"p": 40}, "b": {"p": 30, "q": 25}}
+        rows = plan(fleet, jobs("p", "q"), times, "eco", joules=energy)
+        self.assertEqual({r["id"]: r["worker"] for r in rows}, {"job0": "b", "job1": "a"})
+        fast = plan(fleet, jobs("p"), times, joules=energy)
+        self.assertEqual(fast[0]["worker"], "a")
+
+    def test_invalid_energy_does_not_fall_back_to_watts(self):
+        fleet = [worker("a", "p", watts=50)]
+        for value in (None, True, -1, 0, float("inf"), float("nan"), 10**400):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "joules"):
+                plan(fleet, jobs("p"), {"a": {"p": 1}}, "eco", joules={"a": {"p": value}})
+
     def test_background_and_measurement_are_both_required(self):
         fleet = [worker("a", "p"), worker("b", "p", background=True),
                  worker("c", "other", background=True), worker("d", "p", background=True)]

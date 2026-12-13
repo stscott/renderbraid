@@ -12,6 +12,7 @@ WORKER = {
     'url': 'http://127.0.0.1:7860', 'workloads': {'sky': {'params': {'steps': 6}}},
 }
 JOB = {'id': 'sample', 'workload': 'sky', 'seed': 0, 'ext': 'png'}
+GPU = 'GPU-abcdef01-2345-6789-abcd-0123456789ab'
 
 
 class ConfigTests(unittest.TestCase):
@@ -40,6 +41,28 @@ class ConfigTests(unittest.TestCase):
         for change in ({'name': 'first'}, {'url': 'http://127.0.0.1:07860/'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 load_fleet(self.save({'workers': [WORKER, other | change]}))
+
+    def test_shared_device_compares_effective_telemetry(self):
+        first = dict(WORKER, telemetry={'gpu': GPU.upper()})
+        second = dict(WORKER, name='second', url='http://127.0.0.1:8188',
+                      telemetry={'gpu': GPU, 'pause_c': 82, 'resume_c': 75, 'wait_s': 120})
+        loaded = load_fleet(self.save({'workers': [first, second]}))
+        self.assertEqual(loaded[0]['telemetry'], loaded[1]['telemetry'])
+        for pair in (
+            [WORKER, second], [second, WORKER],
+            [first, dict(second, telemetry={'gpu': GPU, 'pause_c': 85})],
+            [first, dict(second, telemetry={'gpu': GPU[:-1] + 'c'})],
+            [first, dict(second, device='gpu-1')],
+        ):
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, 'telemetry'):
+                load_fleet(self.save({'workers': pair}))
+
+    def test_bad_telemetry_rejected_at_load(self):
+        for value in (None, {}, {'gpu': 'GPU-abcdef01'}, {'gpu': 0},
+                      {'gpu': GPU, 'paus_c': 78}, {'gpu': GPU, 'resume_c': 82},
+                      {'gpu': GPU, 'wait_s': False}, {'gpu': GPU, 'wait_s': 0}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'telemetry'):
+                load_fleet(self.save({'workers': [dict(WORKER, telemetry=value)]}))
 
     def test_invalid_fleets_and_recipes(self):
         for value in ([], {}, {'workers': []}, {'workers': [WORKER], 'extra': True}):

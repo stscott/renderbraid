@@ -7,7 +7,7 @@ import re
 import stat
 import sys
 
-from . import backends
+from . import backends, telemetry
 
 
 def _unique_keys(pairs):
@@ -66,16 +66,33 @@ def load_fleet(path: Path) -> list[dict]:
         raise ValueError('workers: expected a nonempty array')
     names = set()
     endpoints = set()
+    device_settings = {}
+    gpu_devices = {}
     for index, worker in enumerate(workers):
         label = f'workers[{index}]'
         _fields(worker, label, ('name', 'device', 'kind', 'workloads'),
-                ('url', 'watts', 'vram_mb', 'background'))
+                ('url', 'watts', 'vram_mb', 'background', 'telemetry'))
         name = worker['name']
         _identifier(name, f'{label}.name')
         if name in names:
             raise ValueError(f'duplicate worker name {name!r}')
         names.add(name)
-        _identifier(worker['device'], f'{name}.device')
+        device = worker['device']
+        _identifier(device, f'{name}.device')
+        settings = worker.get('telemetry')
+        if 'telemetry' in worker:
+            try:
+                telemetry.validate(settings)
+            except ValueError as exc:
+                raise ValueError(f'{name}.{exc}') from exc
+            for key, default in telemetry.DEFAULTS.items():
+                settings.setdefault(key, default)
+            gpu = 'GPU-' + settings['gpu'][4:].lower()
+            settings['gpu'] = gpu
+            if gpu_devices.setdefault(gpu, device) != device:
+                raise ValueError(f'{name}: one telemetry GPU cannot span multiple devices')
+        if device_settings.setdefault(device, settings) != settings:
+            raise ValueError(f'{name}: workers sharing device {device!r} must agree on telemetry')
         if 'watts' in worker:
             watts = worker['watts']
             if type(watts) not in (int, float) or not 0 < watts <= sys.float_info.max:

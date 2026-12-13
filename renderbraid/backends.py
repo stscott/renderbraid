@@ -126,7 +126,8 @@ def _interrupt(sock):
         pass  # Already closed.
 
 
-def _request(origin, path, deadline, *, payload=None, artifact=None, limit=16 << 20):
+def _request(origin, path, deadline, *, payload=None, artifact=None, limit=16 << 20,
+             json_type=dict):
     body = None if payload is None else json.dumps(payload, allow_nan=False).encode()
     conn = http.client.HTTPConnection(*origin, timeout=_remaining(deadline))
     try:
@@ -171,7 +172,7 @@ def _request(origin, path, deadline, *, payload=None, artifact=None, limit=16 <<
             result = json.loads(data)
         except (ValueError, RecursionError):
             raise RuntimeError('invalid renderer JSON') from None
-        if not isinstance(result, dict) or result.get('error'):
+        if not isinstance(result, json_type) or (isinstance(result, dict) and result.get('error')):
             raise RuntimeError('renderer returned an error')
         return result
 
