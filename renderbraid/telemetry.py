@@ -169,6 +169,35 @@ def measure(worker: dict, stop: Event | None = None):
     stats.update(measured_joules=(previous - start) / 1000, peak_c=peak, cooldown_s=wait)
 
 
+def idle_watts(workers) -> dict[str, float]:
+    """Sample warm idle power once per metered board over one shared pause."""
+    with ExitStack() as stack:
+        devices = {}
+        for worker in workers:
+            if 'telemetry' in worker and worker['device'] not in devices:
+                devices[worker['device']] = stack.enter_context(
+                    _Device().open(worker['telemetry']['gpu']))
+        if not devices:
+            return {}
+
+        # Exclude driver setup and use each counter's actual elapsed time.
+        starts = {key: (device.energy_mj(), time.monotonic())
+                  for key, device in devices.items()}
+        time.sleep(1)
+        readings = {}
+        for key, device in devices.items():
+            start_mj, start_s = starts[key]
+            delta = device.energy_mj() - start_mj
+            elapsed = time.monotonic() - start_s
+            if elapsed <= 0:
+                raise RuntimeError(f'{key}: invalid idle measurement interval')
+            watts = delta / 1000 / elapsed
+            if not 0 < watts <= sys.float_info.max:
+                raise RuntimeError(f'{key}: invalid idle reading from NVML energy counter')
+            readings[key] = watts
+        return readings
+
+
 @contextmanager
 def fleet_energy(workers):
     """Measure all configured devices over the same batch, including idle time.

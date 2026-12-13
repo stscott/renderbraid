@@ -62,6 +62,9 @@ class TelemetryTests(unittest.TestCase):
         with telemetry.measure({'watts': 12}) as stats:
             pass
         self.assertEqual(stats, {})
+        with patch.object(telemetry, 'time') as clock:
+            self.assertEqual(telemetry.idle_watts([{'device': 'cpu', 'watts': 12}]), {})
+            clock.sleep.assert_not_called()
         self.load.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, 'missing driver'):
             with telemetry.measure(WORKER):
@@ -171,6 +174,39 @@ class TelemetryTests(unittest.TestCase):
             self.assertTrue(completed)
             self.assertEqual(stats, {})
         self.assertIn('waiting for active render', self.stderr.getvalue())
+
+    def test_idle_power_uses_one_window_and_actual_elapsed_time(self):
+        workers = [FIRST, dict(FIRST, name='alias'), IDLE, {'device': 'cpu'}]
+        now = 0.0
+
+        def idle(delay):
+            nonlocal now
+            now += delay + 0.25  # The process wakes up late.
+            self.mj += 15625
+            self.idle_mj += 2500
+
+        with patch.object(telemetry, 'time') as clock:
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = idle
+            self.assertEqual(telemetry.idle_watts(workers), {'a': 12.5, 'b': 2})
+            clock.sleep.assert_called_once_with(1)
+        self.assertEqual(self.lib.nvmlShutdown.call_count, 2)
+
+    def test_idle_power_rejects_any_missing_stalled_or_reset_meter(self):
+        for reading in (2**64 - 1, 10000, 1):
+            self.idle_mj = 10000
+            self.lib.nvmlShutdown.reset_mock()
+
+            def idle(delay):
+                self.mj += 5000
+                self.idle_mj = reading
+
+            with self.subTest(reading=reading), patch.object(telemetry, 'time') as clock:
+                clock.monotonic.side_effect = [0, 0, 1, 1]
+                clock.sleep.side_effect = idle
+                with self.assertRaisesRegex(RuntimeError, 'energy counter'):
+                    telemetry.idle_watts([FIRST, IDLE])
+                self.assertEqual(self.lib.nvmlShutdown.call_count, 2)
 
     def test_fleet_counts_shared_board_once_and_includes_unassigned_board(self):
         workers = [FIRST, dict(FIRST, name='alias'), IDLE]

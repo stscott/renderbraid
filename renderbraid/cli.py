@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import secrets
@@ -78,16 +77,16 @@ def _targets(workers: list[dict], workloads: dict) -> dict[str, list[str]]:
 
 
 def _positive(value) -> bool:
-    return type(value) in (int, float) and value > 0 and math.isfinite(value)
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max
 
 
-def _load_profile(path: Path, workers: list[dict], workloads: dict) -> tuple[dict, dict]:
+def _load_profile(path: Path, workers: list[dict], workloads: dict) -> tuple[dict, dict, dict]:
     profile = read_json(path)
     fields = {"version", "fingerprint", "workloads", "samples", "seconds"}
     metered = {worker["name"] for worker in workers if "telemetry" in worker}
     if metered:
         fields.add("joules")
-    if (not isinstance(profile, dict) or profile.keys() != fields
+    if (not isinstance(profile, dict) or profile.keys() not in (fields, fields | {"idle_watts"})
             or type(profile["version"]) is not int or profile["version"] != 1
             or type(profile["samples"]) is not int or profile["samples"] < 1):
         raise ValueError("Invalid or unsupported calibration profile")
@@ -113,6 +112,12 @@ def _load_profile(path: Path, workers: list[dict], workloads: dict) -> tuple[dic
         raise ValueError("Invalid profile workers")
     if not isinstance(joules, dict) or joules.keys() != metered:
         raise ValueError("Invalid profile metered workers")
+    idle_watts = profile.get("idle_watts", {})
+    if "idle_watts" in profile:
+        devices = {worker["device"] for worker in workers if "telemetry" in worker}
+        if (not isinstance(idle_watts, dict) or idle_watts.keys() != devices
+                or not all(_positive(value) for value in idle_watts.values())):
+            raise ValueError("Invalid profile idle_watts")
     for worker, names in targets.items():
         expected = set(names)
         metrics = ("seconds", "joules") if worker in metered else ("seconds",)
@@ -121,7 +126,7 @@ def _load_profile(path: Path, workers: list[dict], workloads: dict) -> tuple[dic
             if (not isinstance(values, dict) or values.keys() != expected
                     or not all(_positive(value) for value in values.values())):
                 raise ValueError(f"Invalid profile {field} for {worker}")
-    return seconds, joules
+    return seconds, joules, idle_watts
 
 
 def _readings(stats: dict) -> str:
@@ -170,10 +175,13 @@ def _calibrate(args, workers, examples, workloads, seeds) -> None:
                 seconds[name][recipe] = median(times)
                 if energies:
                     joules[name][recipe] = median(energies)
+        idle_watts = telemetry.idle_watts(workers)
     profile = {"version": 1, "fingerprint": _fingerprint(workers, workloads),
                "workloads": workloads, "samples": args.samples, "seconds": seconds}
     if joules:
-        profile["joules"] = joules
+        profile.update(joules=joules, idle_watts=idle_watts)
+        for device, watts in idle_watts.items():
+            print(f"{device}: idle {watts:.3f}W", file=sys.stderr)
     _save(args.profile, profile)
 
 
@@ -280,8 +288,8 @@ def main(argv=None) -> int:
         if args.command == "calibrate":
             _calibrate(args, workers, examples, workloads, {job["seed"] for job in jobs})
             return 0
-        seconds, joules = _load_profile(args.profile, workers, workloads)
-        schedule = plan(workers, jobs, seconds, args.mode, joules=joules)
+        seconds, joules, idle_watts = _load_profile(args.profile, workers, workloads)
+        schedule = plan(workers, jobs, seconds, args.mode, joules=joules, idle_watts=idle_watts)
         if args.command == "plan":
             print(json.dumps(schedule, indent=2, allow_nan=False))
             return 0

@@ -48,12 +48,27 @@ A profile contains measured `seconds` by worker and workload, sample count, work
 | `--mode` | Assignment rule |
 | --- | --- |
 | `fast` (default) | Prefer the earliest projected finish, including work already assigned to the device. |
-| `eco` | Prefer the lowest active energy per job. Use the worker's measured calibration joules for that workload if available, otherwise configured `watts` × calibrated seconds. |
+| `eco` | Prefer the lowest predicted energy for the whole batch, including idle time on metered devices. [How Eco plans](#how-eco-plans) |
 | `background` | Use only workers explicitly marked `"background": true`. This doesn't change OS priority. |
 | `capacity` | Prefer the most declared VRAM headroom for the job. |
 | `next-free` | Comparison policy: prefer the earliest available device, breaking ties by fleet order. |
 
-All modes need compatible calibrated workers. A job with no eligible worker prevents planning. `eco` skips workers with neither an energy measurement nor a wattage estimate. It compares measurements and estimates directly, so use comparable power figures. A worker with a lower estimate can beat a metered worker. For a comparison based only on measurements, omit `watts` from unmetered workers before calibration.
+All modes need compatible calibrated workers. A job with no eligible worker prevents planning.
+
+### How Eco plans
+
+A worker that uses fewer joules per job can take longer, leaving other GPUs powered but idle. With a profile containing `idle_watts`, Eco scores each candidate schedule in joules:
+
+```text
+sum of active job energy
+  + sum over devices of idle_watts × (batch seconds − device busy seconds)
+```
+
+For each job, Eco uses the worker's measured calibration joules for that workload, or configured `watts` × calibrated seconds if unmetered. It skips workers with neither value. Measurements and estimates compete directly, so choose comparable wattages. Each device counts once, even if several workers share it. A device assigned no work is idle for the entire batch. Eco counts unmetered idle power as zero, not as a measurement.
+
+Eco compares three schedules: lowest active energy per job, `fast` restricted to energy-eligible workers, and a schedule that assigns each successive job where it adds the least predicted fleet energy. It chooses the lowest predicted total, preferring a shorter batch on a tie. This heuristic doesn't guarantee an optimal schedule or lower actual energy than `fast`.
+
+Older profiles without `idle_watts` still work and retain the active-energy-only policy. Recalibrate with [local NVIDIA telemetry](#local-nvidia-telemetry) to include idle power.
 
 ## Define a batch
 
@@ -126,8 +141,9 @@ If the deadline expires, a sensor fails or the energy counter doesn't advance, c
 ### Reading energy and timing results
 
 - **Profile:** `joules` holds the median measured energy per metered worker and workload, excluding warm-up. Changing telemetry settings requires a new profile. `plan --mode eco` uses the profile, not live sensor readings.
+- **Idle power:** Immediately after the timed renders, calibration measures all metered devices together over one second using NVML energy counters. It prints the average watts per device to stderr and stores them in `idle_watts` by device ID. This is a warm idle sample, not a long-term baseline. If a counter fails or doesn't advance, calibration stops without saving a profile. Unmetered fleets skip this step.
 - **Active jobs:** `measured_joules` is the change in the GPU's energy counter during each render. Missing measurements are `null`; the sum in `report.json` is `null` unless every job succeeded with a measurement. `estimated_joules` is separate: configured watts × actual elapsed seconds.
-- **Whole batch:** `fleet_device_joules` records the counter change for each configured device over the entire run, including cooldown, idle time and GPUs assigned no jobs. Unmetered devices and unavailable readings are `null`. `fleet_measured_joules` sums these readings only when every device has one; otherwise it is `null` and you can still inspect individual readings. This total can be **higher in `eco` mode**: saving energy per job can keep the whole fleet powered for longer.
+- **Whole batch:** `fleet_device_joules` records the counter change for each configured device over the entire run, including cooldown, idle time and GPUs assigned no jobs. Unmetered devices and unavailable readings are `null`. `fleet_measured_joules` sums these readings only when every device has one; otherwise it is `null` and you can still inspect individual readings. Compare this total alongside `wall_s` for the same fleet and jobs to evaluate different modes.
 - **Scope:** GPU counters include other activity on those GPUs, not wall-outlet energy for the machine. Reserve the GPUs for meaningful comparisons. Don't add active, fleet and estimated figures together.
 - **Timing:** metered jobs report sampled peak temperature (`peak_c`) and time waiting to cool before dispatch (`cooldown_s`). Calibrated seconds and job `elapsed_s` exclude cooldown; batch `wall_s` includes it. The planned finish times don't predict thermal waits.
 

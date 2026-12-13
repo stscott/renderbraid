@@ -86,6 +86,50 @@ class SchedulerTests(unittest.TestCase):
         fast = plan(fleet, jobs("p"), times, joules=energy)
         self.assertEqual(fast[0]["worker"], "a")
 
+    def test_eco_crossover_between_single_board_and_proportional_split(self):
+        fleet = [worker("4090", "image"), worker("3080ti", "image")]
+        times = {"4090": {"image": 0.348}, "3080ti": {"image": 0.473}}
+        energy = {"4090": {"image": 100}, "3080ti": {"image": 110}}
+        batch = jobs(*(["image"] * 12))
+        # Splitting adds 50 active joules but eliminates 4.105 idle board-seconds.
+        for watts, expected in [(None, {"4090": 12}), (10, {"4090": 12}),
+                                (20, {"4090": 7, "3080ti": 5})]:
+            idle = None if watts is None else dict.fromkeys(times, watts)
+            for order in (fleet, fleet[::-1]):
+                rows = plan(order, batch, times, "eco", joules=energy, idle_watts=idle)
+                self.assertEqual(Counter(r["worker"] for r in rows), expected)
+
+    def test_eco_marginal_choice_beats_fastest_and_cheapest_for_mixed_batch(self):
+        fleet = [worker("a", "p", "q"), worker("b", "q", watts=11),
+                 worker("c", "q", watts=1), worker("unknown", "q")]
+        times = {"a": {"p": 3, "q": 1}, "b": {"q": 2}, "c": {"q": 1},
+                 "unknown": {"q": 0.1}}
+        energy = {"a": {"p": 60, "q": 10}, "c": {"q": 35}}
+        # q on a: 110 J, b: 92 J, c: 125 J. Fast favors c, active-only favors a.
+        rows = plan(fleet, jobs("q", "p"), times, "eco", joules=energy,
+                    idle_watts={"a": 5, "b": 10})
+        self.assertEqual([(r["id"], r["worker"]) for r in rows],
+                         [("job1", "a"), ("job0", "b")])
+
+    def test_eco_fast_candidate_can_save_more_than_greedy(self):
+        fleet = [worker("a", "p", "q"), worker("b", "p", "q"), worker("unknown", "p")]
+        times = {"a": {"p": 3, "q": 1}, "b": {"p": 1, "q": 2}, "unknown": {"p": 0.1}}
+        energy = {"a": {"p": 6, "q": 5}, "b": {"p": 9, "q": 10}}
+        # Both greedy policies pick a twice (15 J). Fast overlaps p and q (14 J).
+        rows = plan(fleet, jobs("p", "q"), times, "eco", joules=energy,
+                    idle_watts={"a": 1, "b": 1})
+        self.assertEqual([(r["worker"], r["end_s"]) for r in rows], [("b", 1), ("a", 1)])
+
+    def test_eco_counts_unused_board_once_and_breaks_energy_ties_by_time(self):
+        fleet = [worker("cheap", "p", device="x"), worker("quick", "p", device="x"),
+                 worker("one", "q", device="y"), worker("two", "r", device="y")]
+        times = {"cheap": {"p": 3}, "quick": {"p": 1}}
+        energy = {"cheap": {"p": 60}, "quick": {"p": 80}}
+        for watts, expected in [(9, "cheap"), (10, "quick")]:
+            rows = plan(fleet, jobs("p"), times, "eco", joules=energy,
+                        idle_watts={"x": 5, "y": watts})
+            self.assertEqual(rows[0]["worker"], expected)
+
     def test_invalid_energy_does_not_fall_back_to_watts(self):
         fleet = [worker("a", "p", watts=50)]
         for value in (None, True, -1, 0, float("inf"), float("nan"), 10**400):

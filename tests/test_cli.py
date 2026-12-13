@@ -72,13 +72,14 @@ class CliTest(unittest.TestCase):
         with redirect_stdout(stdout), redirect_stderr(stderr):
             result = main(self.args(command, *extra))
         self.assertEqual(result, status, stderr.getvalue())
+        self.stderr = stderr.getvalue()
         if command != "plan" or status:
             self.assertEqual(stdout.getvalue(), "")
         if status:
-            self.assertTrue(stderr.getvalue())
+            self.assertTrue(self.stderr)
         return stdout.getvalue()
 
-    def meter(self, *readings):
+    def meter(self, *readings, idle_watts=4):
         self.workers[0]["telemetry"] = {"gpu": "GPU-12345678-1234-1234-1234-123456789abc"}
         energies = iter(readings)
         self.clock = 0
@@ -116,6 +117,14 @@ class CliTest(unittest.TestCase):
             self.clock += 1
             return self.clock
 
+        def idle(delay):
+            nonlocal counter
+            self.clock += delay
+            counter += int(idle_watts * 1000 * delay)
+
+        clock = self.enterContext(patch("renderbraid.cli.telemetry.time"))
+        clock.monotonic.side_effect = lambda: self.clock
+        clock.sleep.side_effect = idle
         self.enterContext(patch("renderbraid.cli.telemetry._Device", Device))
         self.enterContext(patch("renderbraid.cli.telemetry.measure", measure))
         self.enterContext(patch("renderbraid.cli.perf_counter", tick))
@@ -128,6 +137,8 @@ class CliTest(unittest.TestCase):
         profile = json.loads(self.profile.read_text())
         self.assertEqual(profile["seconds"], {"synth": {"tone": 1}})
         self.assertEqual(profile["joules"], {"synth": {"tone": 5}})
+        self.assertEqual(profile["idle_watts"], {"device": 4})
+        self.assertIn("device: idle 4.000W", self.stderr)
         self.invoke("run", "--mode", "eco")
         report = json.loads((self.out / "report.json").read_text())
         self.assertGreaterEqual(report["wall_s"], 22)
@@ -144,6 +155,8 @@ class CliTest(unittest.TestCase):
         self.workers.append(idle)
         self.meter(5, 6, 8)
         self.invoke("calibrate", "--samples", "1")
+        self.assertEqual(json.loads(self.profile.read_text())["idle_watts"],
+                         {"device": 4, "unused": 2})
         self.invoke("run")
         report = json.loads((self.out / "report.json").read_text())
         self.assertEqual(report["measured_joules"], 8)
@@ -155,6 +168,7 @@ class CliTest(unittest.TestCase):
         self.jobs.append(_job("two", "noise", 2))
         self.meter(5, 6, 8)
         self.invoke("calibrate", "--samples", "1")
+        self.assertEqual(json.loads(self.profile.read_text())["idle_watts"], {"device": 4})
         self.invoke("run", "--mode", "next-free")
         report = json.loads((self.out / "report.json").read_text())
         self.assertEqual([job["measured_joules"] for job in report["jobs"]], [8, None])
@@ -162,6 +176,42 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["fleet_device_joules"], {"device": 18, "other": None})
         self.assertIsNone(report["fleet_measured_joules"])
         self.assertIsNotNone(report["estimated_joules"])
+
+    def test_eco_uses_idle_power_but_legacy_profiles_use_only_active_energy(self):
+        other = self.worker("second", "other", "tone")
+        other["telemetry"] = {"gpu": "GPU-12345678-1234-1234-1234-123456789abd"}
+        self.workers.append(other)
+        self.meter(7, 11, 7, 10)
+        self.invoke("calibrate", "--samples", "1")
+        # The first worker costs 11 J + 2 J idle; the second costs 10 J + 4 J idle.
+        row, = json.loads(self.invoke("plan", "--mode", "eco"))
+        self.assertEqual(row, {"id": "one", "worker": "synth", "device": "device",
+                               "start_s": 0, "end_s": 1})
+        profile = json.loads(self.profile.read_text())
+        del profile["idle_watts"]
+        self.profile.write_text(json.dumps(profile), encoding="utf-8")
+        row, = json.loads(self.invoke("plan", "--mode", "eco"))
+        self.assertEqual(row["worker"], "second")
+
+    def test_invalid_idle_profile_prevents_dispatch(self):
+        self.workers.append(self.worker("cpu", "other", "noise"))
+        self.meter(5, 6)
+        self.invoke("calibrate", "--samples", "1")
+        profile = json.loads(self.profile.read_text())
+        for idle in (None, [], {}, {"synth": 4}, {"device": 4, "other": 2},
+                     *({"device": v} for v in (True, 0, -1, "4", None, float("nan"), float("inf")))):
+            with self.subTest(idle=idle):
+                profile["idle_watts"] = idle
+                self.profile.write_text(json.dumps(profile), encoding="utf-8")
+                self.invoke("run", status=1)
+        self.assertFalse(self.out.exists())
+
+    def test_stalled_idle_counter_after_timed_render_leaves_no_profile(self):
+        self.meter(5, 6, idle_watts=0)
+        self.invoke("calibrate", "--samples", "1", status=1)
+        self.assertIn("idle", self.stderr)
+        self.assertEqual(len((self.root / "seeds").read_text().splitlines()), 2)
+        self.assertFalse(self.profile.exists())
 
     def test_metered_profile_must_cover_all_calibrated_pairs(self):
         self.workers[0] = self.worker("synth", "device", "tone", "noise")
@@ -237,6 +287,7 @@ class CliTest(unittest.TestCase):
         self.jobs += [_job("two", "noise", 2), _job("three", "tone", 3)]
         self.invoke("calibrate", "--samples", "2")
         profile = json.loads(self.profile.read_text())
+        self.assertNotIn("idle_watts", profile)
         seeds = [int(line) for line in (self.root / "seeds").read_text().splitlines()]
         self.assertEqual(len(seeds), 6)  # Two recipes, each one warmup + two samples.
         self.assertEqual(len(set(seeds)), 6)
